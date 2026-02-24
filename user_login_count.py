@@ -63,11 +63,21 @@ def init_db():
             account_id TEXT NOT NULL,
             email TEXT,
             cost_center TEXT,
+            cost_center_country TEXT,
+            cost_center_name TEXT,
+            cost_center_number TEXT,
             looked_up_at TEXT NOT NULL,
             PRIMARY KEY(account_id)
         );
         """
     )
+    # Migrate: add new cost center columns if missing (for existing DBs)
+    cursor = conn.execute("PRAGMA table_info(user_cost_centers)")
+    existing_cols = {row[1] for row in cursor.fetchall()}
+    for col in ["cost_center_country", "cost_center_name", "cost_center_number"]:
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE user_cost_centers ADD COLUMN {col} TEXT")
+
     conn.commit()
     return conn
 
@@ -80,9 +90,15 @@ def get_headers():
 
 
 def api_get(url, params=None, max_retries=5):
-    """GET with retry on 429 rate limiting."""
+    """GET with retry on 429 rate limiting and connection errors."""
     for attempt in range(max_retries):
-        resp = requests.get(url, headers=get_headers(), params=params)
+        try:
+            resp = requests.get(url, headers=get_headers(), params=params)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            wait = min(30 * (attempt + 1), 120)
+            log.warning(f"  Connection error, waiting {wait}s (attempt {attempt + 1}/{max_retries}): {e}")
+            time.sleep(wait)
+            continue
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", 60))
             log.warning(f"  Rate limited, waiting {retry_after}s (attempt {attempt + 1}/{max_retries})...")
@@ -90,17 +106,18 @@ def api_get(url, params=None, max_retries=5):
             continue
         resp.raise_for_status()
         return resp
-    resp.raise_for_status()  # raise on final failure
+    raise requests.exceptions.ConnectionError(f"Failed after {max_retries} retries")
 
 
 def get_group_members(group_id):
     """Fetch all members of a group via the v2 users endpoint filtered by groupId.
 
-    Returns set of account IDs.
+    Returns (set of account IDs, dict of account_id -> email).
     Endpoint: GET /admin/v2/orgs/{orgId}/directories/{directoryId}/users?groupIds={groupId}
     """
     url = f"{API_BASE}/admin/v2/orgs/{ORG_ID}/directories/{DIRECTORY_ID}/users"
     account_ids = set()
+    emails = {}
     cursor = None
 
     while True:
@@ -116,6 +133,9 @@ def get_group_members(group_id):
             account_id = user.get("accountId")
             if account_id:
                 account_ids.add(account_id)
+                email = user.get("email")
+                if email:
+                    emails[account_id] = email
 
         next_link = data.get("links", {}).get("next")
         if next_link and users:
@@ -123,7 +143,7 @@ def get_group_members(group_id):
         else:
             break
 
-    return account_ids
+    return account_ids, emails
 
 
 def get_login_events_for_date(target_date):
@@ -223,10 +243,12 @@ def record_counts(target_date=None):
 
     log.info(f"  {len(logins)} unique users logged in org-wide on {target_date}")
 
+    all_member_emails = {}
     for group in GROUPS:
         try:
             log.info(f"Fetching members for {group['name']}...")
-            members = get_group_members(group["id"])
+            members, member_emails = get_group_members(group["id"])
+            all_member_emails.update(member_emails)
             total = len(members)
             group_logins = members & logins
             logged_in = len(group_logins)
@@ -261,6 +283,32 @@ def record_counts(target_date=None):
                 log.error(f"Response: {e.response.text}")
 
     conn.commit()
+
+    # Auto-resolve cost centers for any new users not yet cached
+    all_logged_in = conn.execute(
+        "SELECT DISTINCT account_id FROM daily_user_logins WHERE date = ?",
+        (target_date,),
+    ).fetchall()
+    new_ids = set()
+    for (aid,) in all_logged_in:
+        row = conn.execute(
+            "SELECT 1 FROM user_cost_centers WHERE account_id = ?", (aid,)
+        ).fetchone()
+        if not row:
+            new_ids.add(aid)
+
+    if new_ids:
+        log.info(f"Resolving cost centers for {len(new_ids)} new users...")
+        try:
+            if LDAP_AUTH == "kerberos":
+                init_kerberos()
+            resolve_cost_centers(conn, new_ids, prefetched_emails=all_member_emails)
+            conn.commit()
+        except Exception as e:
+            log.warning(f"LDAP lookup skipped (not connected?): {e}")
+    else:
+        log.info("All users already have cost centers cached")
+
     conn.close()
 
 
@@ -347,9 +395,13 @@ def ldap_search_batch(uids):
         ] + attrs
         env = None
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        log.warning(f"LDAP unavailable: {e}")
+        return {}
     if result.returncode != 0:
-        log.error(f"ldapsearch failed: {result.stderr.strip()}")
+        log.warning(f"ldapsearch failed: {result.stderr.strip()}")
         return {}
 
     return parse_ldif(result.stdout)
@@ -379,14 +431,14 @@ def parse_ldif(ldif_text):
 
 
 def get_emails_for_accounts(conn, account_ids):
-    """Get emails for account IDs from the daily_user_logins + directory API.
+    """Get emails for account IDs from cache or directory API.
 
     First checks the user_cost_centers cache for known emails,
-    then fetches missing ones from the Atlassian directory API.
+    then paginates through the full directory to find the rest.
     Returns dict of account_id -> email.
     """
     emails = {}
-    to_fetch = []
+    to_fetch = set()
 
     for aid in account_ids:
         row = conn.execute(
@@ -396,43 +448,92 @@ def get_emails_for_accounts(conn, account_ids):
         if row:
             emails[aid] = row[0]
         else:
-            to_fetch.append(aid)
+            to_fetch.add(aid)
 
     if to_fetch:
         log.info(f"  Fetching emails for {len(to_fetch)} users from directory API...")
         url = f"{API_BASE}/admin/v2/orgs/{ORG_ID}/directories/{DIRECTORY_ID}/users"
-        # Fetch in batches of 100 (API limit)
-        for i in range(0, len(to_fetch), 100):
-            batch = to_fetch[i:i + 100]
+        to_fetch_list = list(to_fetch)
+        found = 0
+        batch_size = 5
+        for i in range(0, len(to_fetch_list), batch_size):
+            batch = to_fetch_list[i:i + batch_size]
             batch_str = ",".join(batch)
-            resp = api_get(url, params={"accountIds": batch_str, "limit": 100})
+            resp = api_get(url, params={"accountIds": batch_str, "limit": batch_size})
             data = resp.json()
             for user in data.get("data", []):
                 aid = user.get("accountId")
                 email = user.get("email")
                 if aid and email:
                     emails[aid] = email
+                    found += 1
+            if (i // batch_size + 1) % 100 == 0:
+                log.info(f"    ...fetched {i + batch_size}/{len(to_fetch_list)} emails")
+
+        log.info(f"  Found emails for {found}/{len(to_fetch)} users")
 
     return emails
 
 
-def resolve_cost_centers(conn, account_ids):
+def parse_cost_center(raw):
+    """Parse a cost center string like 'US.R&D Portfolio Lifecycle Management.655'.
+
+    Returns dict with keys: full, country, name, number.
+    Format: {country}.{name}.{number}
+    The last dot-segment is the numeric code, the first is the country,
+    and everything in between is the descriptive name.
+    """
+    if not raw or raw == "unknown":
+        return {"full": raw or "unknown", "country": None, "name": None, "number": None}
+
+    parts = raw.split(".")
+    if len(parts) >= 3:
+        country = parts[0]
+        number = parts[-1]
+        name = ".".join(parts[1:-1])
+        return {"full": raw, "country": country, "name": name, "number": number}
+    elif len(parts) == 2:
+        return {"full": raw, "country": parts[0], "name": parts[1], "number": None}
+    else:
+        return {"full": raw, "country": None, "name": raw, "number": None}
+
+
+def format_cost_center(parsed):
+    """Format parsed cost center for display.
+
+    Example: 'US.R&D Portfolio Lifecycle Management #655'
+    """
+    if not parsed.get("country"):
+        return parsed.get("full", "unknown")
+    parts = [parsed["country"]]
+    if parsed.get("name"):
+        parts.append(parsed["name"])
+    label = ".".join(parts)
+    if parsed.get("number"):
+        label += f" #{parsed['number']}"
+    return label
+
+
+def resolve_cost_centers(conn, account_ids, prefetched_emails=None):
     """Resolve cost centers for a set of account IDs.
 
     1. Check cache (user_cost_centers table)
-    2. For uncached: get emails from Atlassian API, extract UIDs, query LDAP in batches
+    2. For uncached: get emails (from prefetched or Atlassian API), extract UIDs, query LDAP
     3. Cache results for future runs
+
+    If prefetched_emails is provided (dict of account_id -> email), uses those
+    instead of calling the directory API, which avoids slow pagination.
     """
     results = {}
     uncached_ids = []
 
     for aid in account_ids:
         row = conn.execute(
-            "SELECT cost_center FROM user_cost_centers WHERE account_id = ?",
+            "SELECT cost_center, cost_center_country, cost_center_name, cost_center_number FROM user_cost_centers WHERE account_id = ?",
             (aid,),
         ).fetchone()
-        if row:
-            results[aid] = row[0]
+        if row and row[0] and row[0] != "unknown":
+            results[aid] = {"full": row[0], "country": row[1], "name": row[2], "number": row[3]}
         else:
             uncached_ids.append(aid)
 
@@ -443,7 +544,15 @@ def resolve_cost_centers(conn, account_ids):
     log.info(f"  {len(uncached_ids)} users not in cache, resolving via LDAP...")
 
     # Get emails for uncached users
-    emails = get_emails_for_accounts(conn, uncached_ids)
+    if prefetched_emails:
+        emails = {aid: prefetched_emails[aid] for aid in uncached_ids if aid in prefetched_emails}
+        missing = len(uncached_ids) - len(emails)
+        if missing > 0:
+            log.info(f"  {missing} users missing from prefetched emails, fetching from API...")
+            api_emails = get_emails_for_accounts(conn, [aid for aid in uncached_ids if aid not in prefetched_emails])
+            emails.update(api_emails)
+    else:
+        emails = get_emails_for_accounts(conn, uncached_ids)
 
     # Extract UIDs from emails (user@redhat.com -> user)
     uid_to_account = {}
@@ -453,73 +562,81 @@ def resolve_cost_centers(conn, account_ids):
             uid = email.split("@")[0]
             uid_to_account[uid] = (aid, email)
 
-    # Query LDAP in batches
+    # Query LDAP in batches (fail fast if LDAP is unreachable)
     uids = list(uid_to_account.keys())
     ldap_results = {}
+    ldap_failed = False
     for i in range(0, len(uids), LDAP_BATCH_SIZE):
         batch = uids[i:i + LDAP_BATCH_SIZE]
         log.info(f"  LDAP batch {i // LDAP_BATCH_SIZE + 1}: querying {len(batch)} users...")
         batch_results = ldap_search_batch(batch)
+        if not batch_results and i == 0:
+            log.warning("  LDAP unreachable, skipping cost center resolution")
+            ldap_failed = True
+            break
         ldap_results.update(batch_results)
         time.sleep(0.1)
+
+    if ldap_failed:
+        return results
 
     # Store results
     now = datetime.now(timezone.utc).isoformat()
     for uid, (aid, email) in uid_to_account.items():
         ldap_entry = ldap_results.get(uid, {})
-        cost_center = ldap_entry.get("rhatCostCenterDesc", "unknown")
+        raw_cc = ldap_entry.get("rhatCostCenterDesc", "unknown")
+        parsed = parse_cost_center(raw_cc)
         conn.execute(
-            "INSERT OR REPLACE INTO user_cost_centers (account_id, email, cost_center, looked_up_at) VALUES (?, ?, ?, ?)",
-            (aid, email, cost_center, now),
+            """INSERT OR REPLACE INTO user_cost_centers
+               (account_id, email, cost_center, cost_center_country, cost_center_name, cost_center_number, looked_up_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (aid, email, parsed["full"], parsed["country"], parsed["name"], parsed["number"], now),
         )
-        results[aid] = cost_center
+        results[aid] = parsed
 
     # Handle users with no email
     for aid in uncached_ids:
         if aid not in results:
+            parsed = parse_cost_center("unknown")
             conn.execute(
-                "INSERT OR REPLACE INTO user_cost_centers (account_id, email, cost_center, looked_up_at) VALUES (?, ?, ?, ?)",
-                (aid, None, "unknown", now),
+                """INSERT OR REPLACE INTO user_cost_centers
+                   (account_id, email, cost_center, cost_center_country, cost_center_name, cost_center_number, looked_up_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (aid, None, "unknown", None, None, None, now),
             )
-            results[aid] = "unknown"
+            results[aid] = parsed
 
     conn.commit()
     return results
 
 
 def load_cost_center_mapping(csv_path):
-    """Load cost center sorting/grouping rules from CSV.
+    """Load cost center org membership from CSV.
 
-    Expected format TBD - will determine sort order and grouping
-    of cost centers in the output.
+    CSV columns: Name, Job Title, Email, Cost Center Code, Location, Manager UID
+    Returns dict of email (lowercase) -> cost center code, or None if no CSV.
     """
     if not csv_path or not os.path.exists(csv_path):
         return None
+    mapping = {}
     with open(csv_path, newline="") as f:
         reader = csv.DictReader(f)
-        return list(reader)
+        for row in reader:
+            email = (row.get("Email") or "").strip().lower()
+            cc_code = (row.get("Cost Center Code") or "").strip()
+            if email and cc_code:
+                mapping[email] = cc_code
+    return mapping
 
 
-def show_cost_center_report(target_date=None):
-    """Show login breakdown by cost center for a given date."""
+def sync_all_cost_centers():
+    """Resolve and cache cost centers for ALL members of all tracked groups.
+
+    This ensures every current group member has a cost center entry in the DB,
+    regardless of whether they've logged in.
+    """
     conn = init_db()
-    if target_date is None:
-        target_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # Get all unique users who logged in on this date
-    rows = conn.execute(
-        "SELECT DISTINCT account_id FROM daily_user_logins WHERE date = ?",
-        (target_date,),
-    ).fetchall()
-
-    if not rows:
-        print(f"No login data for {target_date}. Run 'counts' first.")
-        conn.close()
-        return
-
-    account_ids = {r[0] for r in rows}
-
-    # Init Kerberos if needed (only prompts if ticket is expired/missing)
     if LDAP_AUTH == "kerberos":
         try:
             init_kerberos()
@@ -527,29 +644,150 @@ def show_cost_center_report(target_date=None):
             conn.close()
             return
 
-    display_date = datetime.strptime(target_date, "%Y-%m-%d").strftime("%m/%d")
+    all_account_ids = set()
+    all_emails = {}  # account_id -> email
+    for group in GROUPS:
+        log.info(f"Fetching all members of {group['name']}...")
+        members, member_emails = get_group_members(group["id"])
+        log.info(f"  {len(members)} members")
+        all_account_ids |= members
+        all_emails.update(member_emails)
 
-    cost_centers = resolve_cost_centers(conn, account_ids)
+    log.info(f"Total unique members across all groups: {len(all_account_ids)}")
+    log.info(f"  Emails collected from group fetch: {len(all_emails)}")
 
-    # Aggregate by cost center
+    # Check how many are already cached with real cost centers
+    cached = conn.execute(
+        "SELECT COUNT(*) FROM user_cost_centers WHERE cost_center IS NOT NULL AND cost_center != 'unknown'"
+    ).fetchone()[0]
+    log.info(f"  Already cached (with cost center): {cached}")
+
+    # Store emails we already have, then resolve via LDAP
+    # Pass pre-fetched emails so resolve doesn't need directory API
+    try:
+        cost_centers = resolve_cost_centers(conn, all_account_ids, prefetched_emails=all_emails)
+    except Exception as e:
+        log.warning(f"LDAP lookup failed (not connected?): {e}")
+        conn.close()
+        return
+
+    # Summary
     cc_counts = {}
-    for cc in cost_centers.values():
-        cc_counts[cc] = cc_counts.get(cc, 0) + 1
+    for parsed in cost_centers.values():
+        label = format_cost_center(parsed)
+        cc_counts[label] = cc_counts.get(label, 0) + 1
 
-    # Sort by CSV mapping if available, otherwise alphabetically
-    mapping = load_cost_center_mapping(COST_CENTER_CSV)
-    if mapping:
-        sort_order = {row.get("cost_center", ""): i for i, row in enumerate(mapping)}
-        sorted_ccs = sorted(cc_counts.items(), key=lambda x: sort_order.get(x[0], 999999))
-    else:
-        sorted_ccs = sorted(cc_counts.items(), key=lambda x: x[0])
+    sorted_ccs = sorted(cc_counts.items(), key=lambda x: (-x[1], x[0]))
 
-    print(f"\n  Cost Center Breakdown for {display_date}")
-    print(f"  {'─' * 40}")
+    print(f"\n  All Members - Cost Center Summary")
+    print(f"  {'─' * 50}")
     for cc, count in sorted_ccs:
         print(f"    {cc}: {count}")
-    print(f"  {'─' * 40}")
-    print(f"    Total: {len(account_ids)}")
+    print(f"  {'─' * 50}")
+    print(f"    Total: {len(all_account_ids)}")
+
+    conn.close()
+
+
+def show_cost_center_report(days=30):
+    """Show login breakdown by cost center for all recorded dates, split by Confluence/Jira.
+
+    If COST_CENTER_CSV is set, only counts users who appear in that CSV (TCramer's org)
+    and groups by their cost center code from the CSV.
+    """
+    conn = init_db()
+
+    # Get all recorded dates
+    all_dates = [r[0] for r in conn.execute(
+        "SELECT DISTINCT date FROM daily_user_logins ORDER BY date ASC LIMIT ?",
+        (days,),
+    ).fetchall()]
+
+    if not all_dates:
+        print("No login data recorded yet. Run 'counts' first.")
+        conn.close()
+        return
+
+    # Load CSV mapping (email -> cost center code) if available
+    mapping = load_cost_center_mapping(COST_CENTER_CSV)
+
+    # Build email -> account_id lookup from cached data
+    email_to_aid = {}
+    aid_to_email = {}
+    rows = conn.execute("SELECT account_id, email FROM user_cost_centers WHERE email IS NOT NULL").fetchall()
+    for aid, email in rows:
+        email_to_aid[email.lower()] = aid
+        aid_to_email[aid] = email.lower()
+
+    if mapping:
+        # Filter to only accounts in TCramer's org
+        org_account_ids = set()
+        for email in mapping:
+            aid = email_to_aid.get(email)
+            if aid:
+                org_account_ids.add(aid)
+        log.info(f"CSV loaded: {len(mapping)} people in org, {len(org_account_ids)} matched to Atlassian accounts")
+
+    for label, group in [("Confluence", GROUPS[0]), ("Jira", GROUPS[1])]:
+        print(f"\n  {label}")
+        print(f"  {'─' * 60}")
+
+        for target_date in all_dates:
+            display_date = datetime.strptime(target_date, "%Y-%m-%d").strftime("%m/%d")
+            rows = conn.execute(
+                "SELECT DISTINCT account_id FROM daily_user_logins WHERE date = ? AND group_id = ?",
+                (target_date, group["id"]),
+            ).fetchall()
+
+            if not rows:
+                print(f"    {display_date}  No logins")
+                continue
+
+            account_ids = {r[0] for r in rows}
+
+            # Filter to org members if CSV provided
+            if mapping:
+                account_ids = account_ids & org_account_ids
+
+            # Aggregate by cost center code from CSV (or LDAP cost center if no CSV)
+            cc_counts = {}
+            for aid in account_ids:
+                if mapping:
+                    email = aid_to_email.get(aid, "")
+                    cc_code = mapping.get(email, "unknown")
+                else:
+                    row = conn.execute(
+                        "SELECT cost_center_number, cost_center FROM user_cost_centers WHERE account_id = ?",
+                        (aid,),
+                    ).fetchone()
+                    cc_code = (row[0] or row[1] or "unknown") if row else "unknown"
+                cc_counts[cc_code] = cc_counts.get(cc_code, 0) + 1
+
+            sorted_ccs = sorted(cc_counts.items(), key=lambda x: (-x[1], x[0]))
+
+            print(f"    {display_date}  Logins: {len(account_ids)}")
+            for cc, count in sorted_ccs:
+                print(f"      {cc}: {count}")
+
+        # Cumulative unique total for this product
+        if mapping:
+            all_unique = conn.execute(
+                "SELECT COUNT(DISTINCT account_id) FROM daily_user_logins WHERE group_id = ?",
+                (group["id"],),
+            ).fetchone()[0]
+            # Filter to org
+            all_aids = {r[0] for r in conn.execute(
+                "SELECT DISTINCT account_id FROM daily_user_logins WHERE group_id = ?",
+                (group["id"],),
+            ).fetchall()}
+            all_unique = len(all_aids & org_account_ids)
+        else:
+            all_unique = conn.execute(
+                "SELECT COUNT(DISTINCT account_id) FROM daily_user_logins WHERE group_id = ?",
+                (group["id"],),
+            ).fetchone()[0]
+        print(f"  {'─' * 60}")
+        print(f"    Total Unique: {all_unique}")
 
     conn.close()
 
@@ -616,8 +854,8 @@ if __name__ == "__main__":
         "command",
         nargs="?",
         default="counts",
-        choices=["counts", "history", "cost-center"],
-        help="counts: record counts (default), history: show stored data, cost-center: breakdown by cost center (in dev)",
+        choices=["counts", "history", "cost-center", "sync"],
+        help="counts: record counts (default), history: show stored data, cost-center: breakdown by cost center, sync: resolve cost centers for all group members",
     )
     parser.add_argument(
         "--days",
@@ -668,4 +906,6 @@ if __name__ == "__main__":
         else:
             record_counts(args.date)
     elif args.command == "cost-center":
-        show_cost_center_report(args.date)
+        show_cost_center_report(args.days)
+    elif args.command == "sync":
+        sync_all_cost_centers()
